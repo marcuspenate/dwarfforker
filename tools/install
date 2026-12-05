@@ -10,7 +10,7 @@ running=0
 enabled=0; tracing=0
 if [ $running = 1 ]; then
   st=$("$DFRUN" dwarfforker status 2>/dev/null)
-  echo "$st" | grep -q "^dwarfforker: enabled" && enabled=1
+  echo "$st" | grep -q ": enabled," && enabled=1
   echo "$st" | grep -q "trace on" && tracing=1
   for i in 1 2 3 4 5; do
     "$DFRUN" unload dwarfforker >/dev/null 2>&1 || true

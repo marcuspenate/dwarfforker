@@ -77,8 +77,14 @@ REQUIRE_GLOBAL(world);
 
 namespace {
 
-constexpr double STALL_MS = 120 * 1000;     // a child with no progress for this long is hung
-constexpr double TIMEOUT_MS = 15 * 60 * 1000;
+// A deadlocked child sleeps: no CPU time and no new step for this long means it is hung. A
+// long step (23 s for SavingWorldInformation on a 28 MB fort) keeps using CPU.
+#ifndef PLUGIN_VERSION
+#define PLUGIN_VERSION "dev"
+#endif
+
+constexpr double STALL_MS = 30 * 1000;
+constexpr double TIMEOUT_MS = 30 * 60 * 1000;
 
 double now_ms() {
     timespec ts;
@@ -313,7 +319,7 @@ void child_start(int out_fd, int in_fd, pid_t parent_tid, const std::string &sna
     child_in = in_fd;
     std::string lock_note = adopt_core_lock(parent_tid);
     prctl(PR_SET_NAME, "dwarfforker");
-    prctl(PR_SET_PTRACER, PR_SET_PTRACER_ANY); // spike: lets gdb attach to a hung child
+    if (trace.f) prctl(PR_SET_PTRACER, PR_SET_PTRACER_ANY); // tracing: let gdb attach to a hung child
     setpriority(PRIO_PROCESS, 0, 10); // the game comes first
     // A crash in the child should just end it: DF's and SDL's crash handlers would run the
     // game's exit code (Steam, sound, ...) in a process that only shares those with the game.
@@ -380,12 +386,75 @@ void child_start(int out_fd, int in_fd, pid_t parent_tid, const std::string &sna
     _exit(0);
 }
 
+// ---- can this system isolate a child? -----------------------------------------------------
+
+bool isolation_checked = false;
+std::string isolation_problem; // empty: background saves are possible
+
+// Forks a minimal child that only tries isolate_files() on two empty folders, so `enable` can
+// say at once whether background saves will work here (Ubuntu's AppArmor and sandboxed
+// Steam installs can refuse unprivileged user namespaces).
+std::string probe_isolation() {
+    char a[] = "/tmp/dwarfforker-probe-XXXXXX", b[] = "/tmp/dwarfforker-probe-XXXXXX";
+    if (!mkdtemp(a)) return std::string("mkdtemp: ") + strerror(errno);
+    if (!mkdtemp(b)) { rmdir(a); return std::string("mkdtemp: ") + strerror(errno); }
+    int p[2];
+    std::string result;
+    if (pipe2(p, O_CLOEXEC) != 0) {
+        result = std::string("pipe: ") + strerror(errno);
+    } else {
+        pid_t pid = fork();
+        if (pid == 0) {
+            close(p[0]);
+            for (int sig : {SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGABRT, SIGTERM})
+                signal(sig, SIG_DFL);
+            std::string err = isolate_files(a, b);
+            (void)!write(p[1], err.data(), err.size());
+            _exit(0);
+        }
+        close(p[1]);
+        if (pid < 0) {
+            result = std::string("fork: ") + strerror(errno);
+        } else {
+            char buf[256];
+            ssize_t n;
+            while ((n = read(p[0], buf, sizeof buf)) > 0) result.append(buf, n);
+            int status = 0;
+            waitpid(pid, &status, 0);
+            if (result.empty() && !(WIFEXITED(status) && WEXITSTATUS(status) == 0))
+                result = "the test process failed";
+        }
+        close(p[0]);
+    }
+    rmdir(a);
+    rmdir(b);
+    return result;
+}
+
 // ---- the parent ---------------------------------------------------------------------------
 
 constexpr double FINISH_TIMEOUT_MS = 60 * 1000;
 
+// user + system CPU time of a process, in clock ticks
+long long cpu_ticks(pid_t pid) {
+    FILE *f = fopen(("/proc/" + std::to_string(pid) + "/stat").c_str(), "r");
+    if (!f) return -1;
+    char buf[1024];
+    size_t n = fread(buf, 1, sizeof buf - 1, f);
+    fclose(f);
+    buf[n] = 0;
+    const char *p = strrchr(buf, ')'); // the name may contain spaces
+    if (!p) return -1;
+    unsigned long long utime = 0, stime = 0;
+    // after ")": state ppid pgrp session tty tpgid flags minflt cminflt majflt cmajflt utime stime
+    if (sscanf(p + 2, "%*c %*d %*d %*d %*d %*d %*u %*u %*u %*u %*u %llu %llu", &utime, &stime) != 2)
+        return -1;
+    return (long long)(utime + stime);
+}
+
 struct Job {
     pid_t pid = 0;
+    long long cpu = -1; // the child's CPU time at the last check
     int fd = -1;       // the child's reports
     int to_child = -1; // the go-ahead for the last step
     double started = 0, last_progress = 0, finish_started = 0;
@@ -531,6 +600,13 @@ void poll_once(color_ostream &out) {
         return;
     }
     double t = now_ms();
+    if (t - job.last_progress > 1000) {
+        long long cpu = cpu_ticks(job.pid);
+        if (cpu != job.cpu) { // still working
+            job.cpu = cpu;
+            job.last_progress = t;
+        }
+    }
     if (t - job.last_progress > STALL_MS || t - job.started > TIMEOUT_MS ||
         (job.finishing && t - job.finish_started > FINISH_TIMEOUT_MS)) {
         kill(job.pid, SIGKILL);
@@ -685,7 +761,9 @@ command_result do_command(color_ostream &out, std::vector<std::string> &params) 
         return CR_OK;
     }
     if (cmd == "status") {
-        out.print("dwarfforker: {}, trace {}\n", is_enabled ? "enabled" : "disabled", trace.f ? "on" : "off");
+        out.print("dwarfforker {}: {}, trace {}\n", PLUGIN_VERSION, is_enabled ? "enabled" : "disabled", trace.f ? "on" : "off");
+        if (isolation_checked && !isolation_problem.empty())
+            out.print("  background saves are not possible here: {}\n", isolation_problem);
         if (job.pid)
             out.print("  saving tick {} in the background for {:.1f} s (pid {}, step {})\n", job.tick,
                       (now_ms() - job.started) / 1000.0, job.pid, sub_name(job.step));
@@ -705,10 +783,20 @@ DFhackCExport command_result plugin_init(color_ostream &out, std::vector<PluginC
 
 DFhackCExport command_result plugin_enable(color_ostream &out, bool enable) {
     is_enabled = enable;
-    struct sigaction sa;
-    sigaction(SIGCHLD, nullptr, &sa);
-    out.print("dwarfforker: {} (SIGCHLD {})\n", enable ? "enabled" : "disabled",
-              sa.sa_handler == SIG_IGN ? "ignored" : sa.sa_handler == SIG_DFL ? "default" : "handled");
+    if (!enable) {
+        out.print("dwarfforker: disabled; saves are normal again\n");
+        return CR_OK;
+    }
+    if (!isolation_checked) {
+        isolation_problem = probe_isolation();
+        isolation_checked = true;
+    }
+    if (isolation_problem.empty()) {
+        out.print("dwarfforker: enabled; autosaves and quicksaves now run in the background\n");
+    } else {
+        out.printerr("dwarfforker: enabled, but this system can't run background saves ({});\n"
+                     "  saves stay normal. See \"How to help\" in the README.\n", isolation_problem);
+    }
     return CR_OK;
 }
 
@@ -732,7 +820,7 @@ DFhackCExport command_result plugin_onupdate(color_ostream &out) {
     if (m.autosave_request && m.save_progress.substage == df::save_substage::OpeningFile) {
         if (foreground_next)
             foreground_next = false; // this one is the fallback: let it run normally
-        else if (is_enabled)
+        else if (is_enabled && isolation_problem.empty())
             fork_save(out);
     }
     return CR_OK;
