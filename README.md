@@ -16,6 +16,14 @@ It needs testers on other systems: see [How to help](#how-to-help).
 `~/.local/share/Bay 12 Games/Dwarf Fortress/save`. dwarfforker writes the same autosave
 folders DF does (`autosave 1`, `2` and `3`).
 
+**From the Steam Workshop (easiest):**
+[subscribe](https://steamcommunity.com/sharedfiles/filedetails/?id=3851344999) and start DF
+with DFHack. dwarfforker installs and enables itself, so it's on while you're subscribed.
+`disable dwarfforker` turns it off until DF restarts. To stop it for good, unsubscribe.
+On Windows the Workshop item does nothing.
+
+**By hand:**
+
 1. Download `dwarfforker-…-linux64.tar.gz` from
    [Releases](https://github.com/marcuspenate/dwarfforker/releases).
 2. Copy `hack/plugins/dwarfforker.plug.so` into DFHack's `hack/plugins` folder. With the
@@ -26,7 +34,8 @@ folders DF does (`autosave 1`, `2` and `3`).
 4. To enable it every time, add the line `enable dwarfforker` to
    `dfhack-config/init/dfhack.init` in the DF folder.
 
-It only loads on DF 53.17 with DFHack 53.17-r1. Uninstall by deleting the `.plug.so` file.
+It only loads on DF 53.17 with DFHack 53.17-r1. Uninstall by deleting the `.plug.so` file
+from `hack/plugins`.
 
 ```
 enable dwarfforker        autosaves and quicksaves run in the background
@@ -40,7 +49,7 @@ dwarfforker trace on|off  log every save step to dwarfforker.log in the DF folde
 The most useful help right now is **playing with it and reporting how it went**, good or bad,
 as a [test report](https://github.com/marcuspenate/dwarfforker/issues/new?template=test-report.yml).
 
-1. Back up your saves, install it and `enable dwarfforker`.
+1. Back up your saves and install it (the Workshop item enables it by itself).
 2. Play until DF autosaves (or run `quicksave`). Watch whether the game keeps running.
 3. Run `dwarfforker status`: it shows how long the background save took.
 4. **Load an autosave that was made in the background** and play it a bit. That's the real
@@ -144,6 +153,9 @@ The plugin builds inside a DFHack 53.17-r1 source tree:
 Development tools:
 
 - `tools/package-linux`: make the release archive.
+- `tools/package-workshop`: make the Steam Workshop mod from that archive. To upload it, copy
+  `dist/workshop/dwarfforker` to `<DF folder>/mods/mod_upload/`, start DF and choose Mods >
+  Publish. `packaging/workshop/steam-file-id` makes DF update the existing item.
 - `tools/install`: build and hot-reload into a dev game.
 - `tools/rundf`: start a dev game off-screen under gdb.
 - `tools/loadsave.lua`: load a save by folder and world.
