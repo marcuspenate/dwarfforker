@@ -776,8 +776,24 @@ command_result do_command(color_ostream &out, std::vector<std::string> &params) 
 } // namespace
 
 DFhackCExport command_result plugin_init(color_ostream &out, std::vector<PluginCommand> &commands) {
-    commands.push_back(PluginCommand("dwarfforker", "Autosaves in a forked process (Linux).", do_command,
-        false, "enable dwarfforker | disable dwarfforker | dwarfforker status | dwarfforker trace on|off\n"));
+    commands.push_back(PluginCommand("dwarfforker", "Autosave without stopping the game (Linux).", do_command,
+        false,
+        "Autosaves and quicksaves run in a copy of the game (fork), so the game keeps going.\n"
+        "\n"
+        "Usage:\n"
+        "\n"
+        "    enable dwarfforker\n"
+        "        Background saves on. Says whether this system can run them.\n"
+        "    disable dwarfforker\n"
+        "        Saves are normal again.\n"
+        "    dwarfforker status\n"
+        "        What it is doing, and how the last background save went.\n"
+        "    dwarfforker trace on|off\n"
+        "        Log every save step to dwarfforker.log in the DF folder.\n"
+        "\n"
+        "\"Save\" in the options menu and save-and-quit stay normal saves. If anything goes\n"
+        "wrong in the copy, dwarfforker falls back to a normal save.\n"
+        "More, and how to help: https://github.com/marcuspenate/dwarfforker\n"));
     return CR_OK;
 }
 
