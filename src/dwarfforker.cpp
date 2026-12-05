@@ -1,0 +1,543 @@
+// dwarfforker: Dwarf Fortress saves in a forked process, so the game never stops for a save (Linux).
+//
+// How DF 53 saves (measured with `dwarfforker trace on`): a save is a state machine that DF's
+// simulation loop advances one step per frame, and DFHack's update runs between the steps.
+// `substage` is the step that runs next:
+//   Initializing .. OffloadingArt   change the live game (cleaning, moving units and art out of
+//                                   memory); fast (~0.1 s)
+//   OpeningFile .. ClosingFile      serialize everything into save/current/world.sav; slow
+//                                   (29 s for a 28 MB fort, 23 s of it in SavingWorldInformation)
+//   Finishing                       copy the world's data files and world.sav into
+//                                   "autosave N_tmp", then swap it in for "autosave N"; ~0.1 s
+//
+// So when an autosave reaches OpeningFile, dwarfforker forks. The parent (the game) marks its own
+// save as finished and plays on. The child is a frozen copy of the game at that frame: it calls
+// DF's mainloop() until the remaining steps are done, tells the parent over a pipe and exits. If the child fails,
+// hangs or crashes, the parent falls back to a normal save.
+//
+// The child has only the thread that forked (DF's simulation thread). It must not touch anything
+// shared with the parent: right after fork its sockets, pipes and devices are pointed at
+// /dev/null (a DFHack plugin in the child, e.g. a network one, would otherwise read and write
+// the parent's connections), and it ends with _exit() so nothing shuts down Steam, SDL or sound.
+//
+// `dwarfforker trace on` logs every save step with a CLOCK_MONOTONIC timestamp to
+// dwarfforker.log in the DF folder (tools/fswatch.py logs file activity on the same clock).
+
+#include <atomic>
+#include <cerrno>
+#include <condition_variable>
+#include <cstdio>
+#include <cstring>
+#include <ctime>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include <dirent.h>
+#include <dlfcn.h>
+#include <fcntl.h>
+#include <signal.h>
+#include <sys/prctl.h>
+#include <sys/resource.h>
+#include <sys/syscall.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#include "Console.h"
+#include "Core.h"
+#include "Export.h"
+#include "PluginManager.h"
+#include "VTableInterpose.h"
+#include "modules/Gui.h"
+
+#include "df/gamest.h"
+#include "df/plotinfost.h"
+#include "df/save_substage.h"
+#include "df/saverst.h"
+#include "df/viewscreen_savegamest.h"
+
+using namespace DFHack;
+
+DFHACK_PLUGIN("dwarfforker");
+DFHACK_PLUGIN_IS_ENABLED(is_enabled);
+REQUIRE_GLOBAL(plotinfo);
+REQUIRE_GLOBAL(game);
+REQUIRE_GLOBAL(cur_year_tick);
+
+namespace {
+
+constexpr double STALL_MS = 120 * 1000;     // a child with no progress for this long is hung
+constexpr double TIMEOUT_MS = 15 * 60 * 1000;
+
+double now_ms() {
+    timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return ts.tv_sec * 1000.0 + ts.tv_nsec / 1e6;
+}
+
+bool in_child = false;
+int child_pipe = -1; // in the child: where it reports progress and the result
+
+// ---- DFHack's core lock ---------------------------------------------------------------------
+//
+// DF's simulation thread holds DFHack's core lock (a recursive mutex) whenever DFHack code runs,
+// so it holds it when we fork. glibc records a recursive mutex's owner as a kernel thread id,
+// and the child's only thread has a new one: the child's next relock would wait forever for a
+// thread that does not exist. The child therefore re-owns the lock under its own id.
+
+// CoreSuspenderBase's protected constructor gives us the mutex without locking it.
+struct CoreLockPeek : DFHack::CoreSuspenderBase {
+    CoreLockPeek() : CoreSuspenderBase(Core::getInstance()) {}
+    void *mutex_address() { return mutex(); }
+};
+
+// Core declares these four consecutively (Core.h); the mirror gives the private counter of
+// threads waiting for the lock, which the child resets since those threads are gone.
+struct CoreLockMirror {
+    std::recursive_timed_mutex mutex;
+    std::condition_variable_any wakeup;
+    std::atomic<std::thread::id> owner;
+    std::atomic<size_t> waiting_tools;
+};
+
+CoreLockMirror *core_lock() {
+    return static_cast<CoreLockMirror *>(CoreLockPeek().mutex_address());
+}
+
+// in the child, before anything else can take the lock
+std::string adopt_core_lock(pid_t parent_tid) {
+    auto *lock = core_lock();
+    auto *m = reinterpret_cast<pthread_mutex_t *>(&lock->mutex); // libstdc++: the pthread mutex comes first
+    int owner = m->__data.__owner;
+    unsigned count = m->__data.__count;
+    if (owner == parent_tid)
+        m->__data.__owner = getpid(); // the child's only thread
+    size_t tools = lock->waiting_tools.exchange(0);
+    return "core lock: owner " + std::to_string(owner) + " -> " + std::to_string(m->__data.__owner) +
+           ", depth " + std::to_string(count) + ", " + std::to_string(tools) + " waiting tool(s) dropped";
+}
+
+// ---- trace --------------------------------------------------------------------------------
+
+struct Saver {
+    int sub = -2; // -2: this save machine does not exist right now
+    int stage = 0;
+    bool operator==(const Saver &) const = default;
+};
+
+struct Sample {
+    bool auto_req = false;
+    Saver autosave, manual, screen;
+    bool manual_req = false;
+    int32_t tick = 0;
+    bool operator==(const Sample &) const = default;
+};
+
+Saver read_saver(const df::saverst &s) { return {int(s.substage), s.stage}; }
+
+df::viewscreen_savegamest *save_screen() {
+    return virtual_cast<df::viewscreen_savegamest>(Gui::getDFViewscreen(true));
+}
+
+Sample sample() {
+    Sample s;
+    s.auto_req = plotinfo->main.autosave_request;
+    s.autosave = read_saver(plotinfo->main.save_progress);
+    s.manual_req = game->main_interface.options.do_manual_save;
+    s.manual = read_saver(game->main_interface.options.saver);
+    if (auto scr = save_screen())
+        s.screen = read_saver(scr->saver);
+    s.tick = *cur_year_tick;
+    return s;
+}
+
+std::string sub_name(int sub) {
+    if (sub == -2) return "-";
+    return ENUM_KEY_STR(save_substage, df::save_substage(sub));
+}
+
+std::string describe(const Sample &s) {
+    char buf[256];
+    snprintf(buf, sizeof buf, "tick %d | auto%s %s/%d | menu%s %s/%d | screen %s/%d", s.tick,
+             s.auto_req ? "*" : "", sub_name(s.autosave.sub).c_str(), s.autosave.stage,
+             s.manual_req ? "*" : "", sub_name(s.manual.sub).c_str(), s.manual.stage,
+             sub_name(s.screen.sub).c_str(), s.screen.stage);
+    return buf;
+}
+
+struct Trace {
+    FILE *f = nullptr;
+    double last_update = 0;
+    Sample last;
+    bool have_last = false;
+
+    void line(const std::string &text) {
+        if (!f) return;
+        // CLOCK_MONOTONIC seconds, as tools/fswatch.py
+        fprintf(f, "%.3f %s %s\n", now_ms() / 1000.0, in_child ? "[child]" : "       ", text.c_str());
+        fflush(f);
+    }
+    bool start(color_ostream &out) {
+        if (f) return true;
+        f = fopen("dwarfforker.log", "a");
+        if (!f) {
+            out.printerr("dwarfforker: cannot open dwarfforker.log\n");
+            return false;
+        }
+        have_last = false;
+        last_update = 0;
+        line("trace on, pid " + std::to_string(getpid()) + ", command thread " +
+             std::to_string(syscall(SYS_gettid)));
+        return true;
+    }
+    void stop() {
+        if (!f) return;
+        line("trace off");
+        fclose(f);
+        f = nullptr;
+    }
+    void update() {
+        if (!f) return;
+        double t = now_ms();
+        Sample s = sample();
+        if (!have_last) {
+            line("first update on thread " + std::to_string(syscall(SYS_gettid)) + ": " + describe(s));
+        } else {
+            double gap = t - last_update;
+            if (gap > 50)
+                line("  (" + std::to_string(int(gap)) + " ms since the previous update)");
+            if (!(s == last))
+                line(describe(s));
+        }
+        last = s;
+        have_last = true;
+        last_update = t;
+    }
+} trace;
+
+// both to the DFHack console and, when tracing, to the log
+void say(color_ostream &out, const std::string &text, bool error = false) {
+    trace.line(text);
+    if (in_child) return; // the child must not use the console (its lock may be held forever)
+    if (error)
+        out.printerr("dwarfforker: {}\n", text);
+    else
+        out.print("dwarfforker: {}\n", text);
+}
+
+// ---- the child ----------------------------------------------------------------------------
+
+// Points every socket, pipe, device and anonymous fd (eventfd, epoll, ...) at /dev/null, keeping
+// the numbers taken so that files the save opens can't land on them.
+void isolate_fds(int keep) {
+    int null_fd = open("/dev/null", O_RDWR | O_CLOEXEC);
+    DIR *d = opendir("/proc/self/fd");
+    if (null_fd < 0 || !d) return;
+    std::vector<int> fds;
+    while (dirent *e = readdir(d)) {
+        int fd = atoi(e->d_name);
+        if (e->d_name[0] >= '0' && e->d_name[0] <= '9' && fd != dirfd(d))
+            fds.push_back(fd);
+    }
+    closedir(d);
+    int redirected = 0;
+    for (int fd : fds) {
+        if (fd == keep || fd == null_fd || (trace.f && fd == fileno(trace.f))) continue;
+        char link[256];
+        ssize_t n = readlink(("/proc/self/fd/" + std::to_string(fd)).c_str(), link, sizeof link - 1);
+        if (n <= 0) continue;
+        link[n] = 0;
+        bool shared = !strncmp(link, "socket:", 7) || !strncmp(link, "pipe:", 5) ||
+                      !strncmp(link, "anon_inode:", 11) ||
+                      (!strncmp(link, "/dev/", 5) && strcmp(link, "/dev/null"));
+        if (shared && dup2(null_fd, fd) == fd) redirected++;
+    }
+    close(null_fd);
+    trace.line("redirected " + std::to_string(redirected) + " of " + std::to_string(fds.size()) +
+               " fds to /dev/null");
+}
+
+void child_report(const std::string &msg) {
+    std::string line = msg + "\n";
+    (void)!write(child_pipe, line.data(), line.size());
+}
+
+void child_start(int fd, pid_t parent_tid) {
+    in_child = true;
+    child_pipe = fd;
+    std::string lock_note = adopt_core_lock(parent_tid);
+    prctl(PR_SET_NAME, "dwarfforker");
+    prctl(PR_SET_PTRACER, PR_SET_PTRACER_ANY); // spike: lets gdb attach to a hung child
+    setpriority(PRIO_PROCESS, 0, 10); // the game comes first
+    isolate_fds(fd);
+    trace.line("child started, pid " + std::to_string(getpid()) + "; " + lock_note);
+}
+
+// The child never returns to DF's simulation loop (enablerst::async_loop): that loop only runs
+// a frame when the main thread grants one, and the child has no main thread. Nor does it return
+// to DFHack, so no other plugin or Lua timer runs in the child. It calls DF's mainloop() itself
+// (dwarfort exports it) until the save is done, and exits.
+[[noreturn]] void child_run() {
+    using mainloop_fn = char (*)();
+    auto mainloop = reinterpret_cast<mainloop_fn>(dlsym(RTLD_DEFAULT, "_Z8mainloopv"));
+    if (!mainloop) {
+        child_report("fail DF's mainloop not found");
+        _exit(1);
+    }
+    auto &m = plotinfo->main;
+    int last_sub = -3;
+    long frames = 0;
+    while (m.autosave_request) {
+        int sub = int(m.save_progress.substage);
+        if (sub != last_sub) {
+            child_report("step " + std::to_string(sub));
+            trace.line("step " + sub_name(sub));
+            last_sub = sub;
+        }
+        if (mainloop()) {
+            child_report("fail DF wanted to quit");
+            _exit(2);
+        }
+        frames++;
+    }
+    // DF clears the request once Finishing has swapped the new autosave folder in
+    trace.line("done after " + std::to_string(frames) + " frames, at tick " + std::to_string(*cur_year_tick));
+    child_report("done " + sub_name(int(m.save_progress.substage)));
+    _exit(0);
+}
+
+// ---- the parent ---------------------------------------------------------------------------
+
+struct Job {
+    pid_t pid = 0;
+    int fd = -1;
+    double started = 0, last_progress = 0;
+    int32_t tick = 0;
+    std::string received;
+    int step = -1;
+};
+Job job;
+std::vector<pid_t> to_reap;
+bool foreground_next = false; // the next save runs normally (after a failed background one)
+std::string last_result = "no background save yet";
+
+void reap() {
+    for (size_t i = 0; i < to_reap.size();) {
+        int status;
+        pid_t r = waitpid(to_reap[i], &status, WNOHANG);
+        if (r == 0) { i++; continue; } // still exiting
+        to_reap.erase(to_reap.begin() + i); // reaped, or not our child to reap (SIGCHLD ignored)
+    }
+}
+
+// starts a normal save the way DFHack's quicksave does
+void start_foreground_save() {
+    auto &m = plotinfo->main;
+    m.autosave_request = true;
+    m.autosave_timer = 5;
+    m.save_progress.substage = df::save_substage::Initializing;
+    m.save_progress.stage = 0;
+    m.save_progress.info.nemesis_save_file_id.clear();
+    m.save_progress.info.nemesis_member_idx.clear();
+    m.save_progress.info.units.clear();
+    m.save_progress.info.cur_unit_chunk = nullptr;
+    m.save_progress.info.cur_unit_chunk_num = -1;
+    m.save_progress.info.units_offloaded = -1;
+}
+
+void finish_job(color_ostream &out, bool ok, const std::string &why) {
+    double secs = (now_ms() - job.started) / 1000.0;
+    if (job.fd >= 0) close(job.fd);
+    to_reap.push_back(job.pid);
+    char buf[256];
+    if (ok) {
+        snprintf(buf, sizeof buf, "background save of tick %d finished in %.1f s", job.tick, secs);
+        say(out, buf);
+    } else {
+        snprintf(buf, sizeof buf, "background save of tick %d failed after %.1f s (%s, last step %s); saving normally",
+                 job.tick, secs, why.c_str(), sub_name(job.step).c_str());
+        say(out, buf, true);
+        foreground_next = true;
+        start_foreground_save();
+    }
+    last_result = buf;
+    job = Job();
+    reap();
+}
+
+// in the parent, every frame while a child is saving
+void poll_job(color_ostream &out) {
+    char buf[512];
+    ssize_t n;
+    while ((n = read(job.fd, buf, sizeof buf)) > 0) {
+        job.received.append(buf, n);
+        job.last_progress = now_ms();
+    }
+    bool eof = n == 0;
+    size_t nl;
+    while ((nl = job.received.find('\n')) != std::string::npos) {
+        std::string line = job.received.substr(0, nl);
+        job.received.erase(0, nl + 1);
+        if (line.rfind("step ", 0) == 0) {
+            job.step = atoi(line.c_str() + 5);
+        } else if (line.rfind("done", 0) == 0) {
+            finish_job(out, true, "");
+            return;
+        }
+    }
+    if (eof) {
+        int status = 0;
+        std::string why = "the child exited";
+        if (waitpid(job.pid, &status, WNOHANG) == job.pid && WIFSIGNALED(status))
+            why = std::string("the child crashed: ") + strsignal(WTERMSIG(status));
+        finish_job(out, false, why);
+        return;
+    }
+    double t = now_ms();
+    if (t - job.last_progress > STALL_MS || t - job.started > TIMEOUT_MS) {
+        kill(job.pid, SIGKILL);
+        waitpid(job.pid, nullptr, 0); // dies at once; don't leave a zombie
+        finish_job(out, false, "the child stopped making progress");
+    }
+}
+
+// a save may not start while a child still writes: both would use save/current/world.sav
+void wait_for_child(color_ostream &out, const char *reason) {
+    if (!job.pid) return;
+    say(out, std::string("waiting for the background save to finish: ") + reason);
+    while (job.pid) {
+        usleep(50 * 1000);
+        poll_job(out);
+    }
+}
+
+void fork_save(color_ostream &out) {
+    auto &info = plotinfo->main.save_progress.info;
+    if (!info.units.empty() || info.cur_unit_chunk || !info.nemesis_save_file_id.empty()) {
+        // keep the spike conservative: the offloading steps left work for the later ones
+        say(out, "units are still being offloaded; saving normally");
+        return;
+    }
+    int p[2];
+    if (pipe2(p, O_CLOEXEC) != 0) {
+        say(out, std::string("pipe failed: ") + strerror(errno) + "; saving normally", true);
+        return;
+    }
+    int32_t tick = *cur_year_tick;
+    trace.line("forking at tick " + std::to_string(tick));
+    fflush(nullptr); // or the child would write out the parent's buffered output again
+    // sanity check of the CoreLockMirror layout: the lock is ours (the simulation thread's) now
+    auto *lock = core_lock();
+    if (lock->owner.load() != std::this_thread::get_id()) {
+        close(p[0]);
+        close(p[1]);
+        say(out, "DFHack's core lock does not look as expected; saving normally", true);
+        return;
+    }
+    pid_t tid = syscall(SYS_gettid);
+    double t0 = now_ms();
+    pid_t pid = fork();
+    if (pid == 0) {
+        close(p[0]);
+        child_start(p[1], tid);
+        child_run(); // OpeningFile .. Finishing, in the child only
+    }
+    double fork_ms = now_ms() - t0;
+    close(p[1]);
+    if (pid < 0) {
+        close(p[0]);
+        say(out, std::string("fork failed: ") + strerror(errno) + "; saving normally", true);
+        return;
+    }
+    fcntl(p[0], F_SETFL, O_NONBLOCK);
+    // the parent's own save ends here, as a finished save would leave it
+    auto &m = plotinfo->main;
+    m.autosave_request = false;
+    m.autosave_timer = 0;
+    m.save_progress.substage = df::save_substage::Finishing;
+    m.save_progress.stage = int(df::save_substage::Finishing);
+    job = Job();
+    job.pid = pid;
+    job.fd = p[0];
+    job.started = job.last_progress = now_ms();
+    job.tick = tick;
+    char buf[128];
+    snprintf(buf, sizeof buf, "saving tick %d in the background (pid %d, fork took %.1f ms)", tick, pid, fork_ms);
+    say(out, buf);
+}
+
+// ---- DFHack -------------------------------------------------------------------------------
+
+command_result do_command(color_ostream &out, std::vector<std::string> &params) {
+    std::string cmd = params.empty() ? "status" : params[0];
+    if (cmd == "trace" && params.size() == 2 && (params[1] == "on" || params[1] == "off")) {
+        if (params[1] == "on") {
+            if (!trace.start(out)) return CR_FAILURE;
+            out.print("dwarfforker: tracing saves to dwarfforker.log\n");
+        } else {
+            trace.stop();
+            out.print("dwarfforker: trace off\n");
+        }
+        return CR_OK;
+    }
+    if (cmd == "status") {
+        out.print("dwarfforker: {}, trace {}\n", is_enabled ? "enabled" : "disabled", trace.f ? "on" : "off");
+        if (job.pid)
+            out.print("  saving tick {} in the background for {:.1f} s (pid {}, step {})\n", job.tick,
+                      (now_ms() - job.started) / 1000.0, job.pid, sub_name(job.step));
+        out.print("  last: {}\n  now: {}\n", last_result, describe(sample()));
+        return CR_OK;
+    }
+    return CR_WRONG_USAGE;
+}
+
+} // namespace
+
+DFhackCExport command_result plugin_init(color_ostream &out, std::vector<PluginCommand> &commands) {
+    commands.push_back(PluginCommand("dwarfforker", "Autosaves in a forked process (Linux).", do_command,
+        false, "enable dwarfforker | disable dwarfforker | dwarfforker status | dwarfforker trace on|off\n"));
+    return CR_OK;
+}
+
+DFhackCExport command_result plugin_enable(color_ostream &out, bool enable) {
+    is_enabled = enable;
+    struct sigaction sa;
+    sigaction(SIGCHLD, nullptr, &sa);
+    out.print("dwarfforker: {} (SIGCHLD {})\n", enable ? "enabled" : "disabled",
+              sa.sa_handler == SIG_IGN ? "ignored" : sa.sa_handler == SIG_DFL ? "default" : "handled");
+    return CR_OK;
+}
+
+DFhackCExport command_result plugin_shutdown(color_ostream &out) {
+    wait_for_child(out, "the plugin is unloading");
+    trace.stop();
+    return CR_OK;
+}
+
+DFhackCExport command_result plugin_onupdate(color_ostream &out) {
+    trace.update();
+    reap();
+    auto &m = plotinfo->main;
+    if (job.pid) {
+        poll_job(out);
+        bool new_save = (m.autosave_request && m.save_progress.substage == df::save_substage::Initializing) ||
+                        game->main_interface.options.do_manual_save || save_screen();
+        if (new_save) wait_for_child(out, "another save is starting");
+        return CR_OK;
+    }
+    if (m.autosave_request && m.save_progress.substage == df::save_substage::OpeningFile) {
+        if (foreground_next)
+            foreground_next = false; // this one is the fallback: let it run normally
+        else if (is_enabled)
+            fork_save(out);
+    }
+    return CR_OK;
+}
+
+DFhackCExport command_result plugin_onstatechange(color_ostream &out, state_change_event e) {
+    if (trace.f) trace.line("state change " + std::to_string(int(e)));
+    if (!in_child && (e == SC_BEGIN_UNLOAD || e == SC_WORLD_UNLOADED))
+        wait_for_child(out, "the world is unloading");
+    return CR_OK;
+}

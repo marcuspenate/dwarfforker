@@ -1,0 +1,11 @@
+#!/bin/sh
+# Start the dev game (df-dev) without a window, under gdb so crashes leave a backtrace in
+# df-dev/gdb-run.log. SDL's offscreen driver renders into memory: nothing shows on the
+# desktop. df-dev has [SOUND:NO]. Control it with dfplex/tools/dfrun.
+cd "$(dirname "$0")/../../df-dev"
+. ./.dfhackrc
+export SDL_VIDEODRIVER=offscreen
+LD_LIBRARY_PATH=. exec gdb -q -batch -ex "set pagination off" -ex "set debuginfod enabled off" \
+  -ex "set detach-on-fork on" -ex "set follow-fork-mode parent" \
+  -ex "handle SIGPIPE nostop noprint pass" -ex "handle SIGUSR1 nostop noprint pass" \
+  -ex run -ex "thread apply all bt 25" --args ./dwarfort < /dev/null > gdb-run.log 2>&1

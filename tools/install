@@ -1,0 +1,21 @@
+#!/bin/sh
+# Build dwarfforker and put it into the dev game (df-dev), reloading it if DF is running.
+# Never overwrite a .so that DF has mapped: unload first, then copy + rename.
+set -e
+ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
+DFRUN="$ROOT/dfplex/tools/dfrun"
+if ninja -C "$ROOT/dfhack/build" dwarfforker 2>&1 | grep -E "error|warning:|FAILED"; then exit 1; fi
+running=0
+"$DFRUN" lua 'print(1)' 2>/dev/null | grep -qx 1 && running=1
+if [ $running = 1 ]; then
+  for i in 1 2 3 4 5; do
+    "$DFRUN" unload dwarfforker >/dev/null 2>&1 || true
+    "$DFRUN" plug dwarfforker | grep -q "unloaded\|not loaded" && break
+    sleep 0.2
+  done
+fi
+P="$ROOT/df-dev/hack/plugins"
+command cp -f "$ROOT/dfhack/build/plugins/external/dwarfforker/dwarfforker.plug.so" "$P/dwarfforker.plug.so.new"
+mv -f "$P/dwarfforker.plug.so.new" "$P/dwarfforker.plug.so"
+[ $running = 1 ] && "$DFRUN" load dwarfforker
+echo "dwarfforker installed (dev game running: $running)"
