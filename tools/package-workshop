@@ -1,0 +1,46 @@
+#!/bin/sh
+# Builds the Steam Workshop mod from the Linux release package in dist/, so the Workshop and
+# GitHub ship the same binary:
+#   dist/workshop/dwarfforker/  info.txt, preview.png, LICENSE-dwarfforker.txt,
+#                               plugin/linux64/dwarfforker.plug.so,
+#                               plugin/manifest.txt (dwarfforker and DFHack versions),
+#                               scripts_modinstalled/dwarfforker-install.lua (copies the plugin into
+#                               DFHack's hack/plugins, loads and enables it when DFHack starts)
+# Usage: tools/package-workshop [VERSION]   (default: the newest tag, e.g. 0.1.0)
+# Publishing: copy dist/workshop/dwarfforker into "<DF folder>/mods/mod_upload/", start DF, Mods,
+# Publish. After the first upload DF appends [STEAM_FILE_ID:N] to the uploaded info.txt: put N
+# into packaging/workshop/steam-file-id so later uploads update that item instead of making a new one.
+set -e
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+VERSION="${1:-$(git -C "$ROOT" describe --tags --abbrev=0 | sed 's/^v//')}"
+DFHACK_CMAKE="$ROOT/../dfhack/CMakeLists.txt"
+DF_VERSION=$(sed -n 's/^set(DF_VERSION "\(.*\)")/\1/p' "$DFHACK_CMAKE")
+DFHACK_VERSION="$DF_VERSION-$(sed -n 's/^set(DFHACK_RELEASE "\(.*\)")/\1/p' "$DFHACK_CMAKE")"
+TGZ="$ROOT/dist/dwarfforker-$VERSION-df$DF_VERSION-linux64.tar.gz"
+[ -f "$TGZ" ] || { echo "missing $TGZ (make it with tools/package-linux)" >&2; exit 1; }
+NUMERIC=$(echo "$VERSION" | awk -F. '{ printf "%d", $1*10000 + $2*100 + $3 }') # 0.1.0 -> 100
+
+stage=$(mktemp -d)
+trap 'rm -rf "$stage"' EXIT
+tar -C "$stage" -xzf "$TGZ"
+so="$stage/hack/plugins/dwarfforker.plug.so"
+strings "$so" | grep -qx "$DFHACK_VERSION" || { echo "$so is not built for DFHack $DFHACK_VERSION" >&2; exit 1; }
+strings "$so" | grep -qx "$VERSION" || { echo "$so is not version $VERSION" >&2; exit 1; }
+
+mod="$ROOT/dist/workshop/dwarfforker"
+rm -rf "$mod"
+mkdir -p "$mod/plugin/linux64" "$mod/scripts_modinstalled"
+command cp -f "$so" "$mod/plugin/linux64/"
+printf 'version=%s\ndfhack=%s\n' "$VERSION" "$DFHACK_VERSION" > "$mod/plugin/manifest.txt"
+command cp -f "$ROOT/packaging/workshop/scripts_modinstalled/dwarfforker-install.lua" "$mod/scripts_modinstalled/"
+command cp -f "$stage/LICENSE-dwarfforker.txt" "$mod/"
+sed -e "s/@VERSION@/$VERSION/g" -e "s/@NUMERIC_VERSION@/$NUMERIC/g" \
+    -e "s/@DF_VERSION@/$DF_VERSION/g" -e "s/@DFHACK_VERSION@/$DFHACK_VERSION/g" \
+    "$ROOT/packaging/workshop/info.txt.in" > "$mod/info.txt"
+# DF ends a tag's value at the first ':', so values must not contain one (no "https://")
+if grep -n '^\[[A-Z_]*:.*:' "$mod/info.txt" >&2; then echo "info.txt: a value above contains ':'" >&2; exit 1; fi
+if [ -s "$ROOT/packaging/workshop/steam-file-id" ]; then
+  printf '[STEAM_FILE_ID:%s]\n' "$(tr -dc 0-9 < "$ROOT/packaging/workshop/steam-file-id")" >> "$mod/info.txt"
+fi
+python3 "$ROOT/tools/workshop-preview.py" "$mod/preview.png"
+echo "$mod"; (cd "$mod" && find . -type f | sort | xargs ls -l | awk '{ print $5, $9 }')
