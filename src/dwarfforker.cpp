@@ -776,8 +776,10 @@ command_result do_command(color_ostream &out, std::vector<std::string> &params) 
 } // namespace
 
 DFhackCExport command_result plugin_init(color_ostream &out, std::vector<PluginCommand> &commands) {
+    // (interactive, unlocked): the command runs under DFHack's core lock, so never alongside the
+    // game's own update
     commands.push_back(PluginCommand("dwarfforker", "Autosave without stopping the game (Linux).", do_command,
-        false,
+        false, false,
         "Autosaves and quicksaves run in a copy of the game (fork), so the game keeps going.\n"
         "\n"
         "Usage:\n"
