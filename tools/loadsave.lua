@@ -1,7 +1,9 @@
 -- Load a save by folder name from DF 53's title screen, in any of the worlds (DFHack's load-save.lua predates the
 -- 53.x title screen). Run repeatedly: each call advances one step and prints the next action.
---   dfrun lua -f $PWD/tools/loadsave.lua "autosave 3"   (the path must be absolute)
-local name = ... or qerror('usage: loadsave.lua FOLDER')
+--   dfrun lua -f $PWD/tools/loadsave.lua "autosave 3" region1   (the path must be absolute)
+local name, world = ...
+if not name then qerror('usage: loadsave.lua FOLDER [WORLD]  (WORLD: the folder the world is listed as)') end
+world = world or name
 local gui = require('gui')
 local scr = dfhack.gui.getDFViewscreen(true)
 if not df.viewscreen_titlest:is_instance(scr) then
@@ -24,13 +26,13 @@ if scr.mode == df.title_mode_type.Main or scr.mode == 0 then
 elseif scr.mode == 2 then
     -- the worlds are listed like the saves; pick the one this save belongs to
     for i, h in ipairs(scr.savegame_header_world) do
-        if h.filename_noext == name then
+        if h.filename_noext == world then
             click(sw // 2, top + 3 * i)
             print('step: world ' .. i)
             return
         end
     end
-    qerror('no world with a save named ' .. name)
+    qerror('no world listed as ' .. world)
 elseif scr.mode == 3 then
     for i, h in ipairs(scr.savegame_header_game) do
         if h.filename_noext == name then

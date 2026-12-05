@@ -23,12 +23,14 @@
 // `dwarfforker trace on` logs every save step with a CLOCK_MONOTONIC timestamp to
 // dwarfforker.log in the DF folder (tools/fswatch.py logs file activity on the same clock).
 
+#include <algorithm>
 #include <atomic>
 #include <cerrno>
 #include <condition_variable>
 #include <cstdio>
 #include <cstring>
 #include <ctime>
+#include <filesystem>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -37,9 +39,12 @@
 #include <dirent.h>
 #include <dlfcn.h>
 #include <fcntl.h>
+#include <sched.h>
 #include <signal.h>
+#include <sys/mount.h>
 #include <sys/prctl.h>
 #include <sys/resource.h>
+#include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -51,11 +56,13 @@
 #include "VTableInterpose.h"
 #include "modules/Gui.h"
 
+#include "df/d_init.h"
 #include "df/gamest.h"
 #include "df/plotinfost.h"
 #include "df/save_substage.h"
 #include "df/saverst.h"
 #include "df/viewscreen_savegamest.h"
+#include "df/world.h"
 
 using namespace DFHack;
 
@@ -64,6 +71,9 @@ DFHACK_PLUGIN_IS_ENABLED(is_enabled);
 REQUIRE_GLOBAL(plotinfo);
 REQUIRE_GLOBAL(game);
 REQUIRE_GLOBAL(cur_year_tick);
+REQUIRE_GLOBAL(d_init);
+REQUIRE_GLOBAL(pause_state);
+REQUIRE_GLOBAL(world);
 
 namespace {
 
@@ -228,9 +238,11 @@ void say(color_ostream &out, const std::string &text, bool error = false) {
 
 // ---- the child ----------------------------------------------------------------------------
 
+int child_in = -1; // in the child: the parent's go-ahead for the last step
+
 // Points every socket, pipe, device and anonymous fd (eventfd, epoll, ...) at /dev/null, keeping
 // the numbers taken so that files the save opens can't land on them.
-void isolate_fds(int keep) {
+void isolate_fds(const std::vector<int> &keep) {
     int null_fd = open("/dev/null", O_RDWR | O_CLOEXEC);
     DIR *d = opendir("/proc/self/fd");
     if (null_fd < 0 || !d) return;
@@ -243,7 +255,9 @@ void isolate_fds(int keep) {
     closedir(d);
     int redirected = 0;
     for (int fd : fds) {
-        if (fd == keep || fd == null_fd || (trace.f && fd == fileno(trace.f))) continue;
+        if (fd == null_fd || (trace.f && fd == fileno(trace.f)) ||
+            std::find(keep.begin(), keep.end(), fd) != keep.end())
+            continue;
         char link[256];
         ssize_t n = readlink(("/proc/self/fd/" + std::to_string(fd)).c_str(), link, sizeof link - 1);
         if (n <= 0) continue;
@@ -258,19 +272,63 @@ void isolate_fds(int keep) {
                " fds to /dev/null");
 }
 
+bool write_proc(const char *path, const std::string &text) {
+    int fd = open(path, O_WRONLY | O_CLOEXEC);
+    if (fd < 0) return false;
+    bool ok = write(fd, text.data(), text.size()) == ssize_t(text.size());
+    close(fd);
+    return ok;
+}
+
+// Gives the child its own view of save/current: the snapshot the parent took at the fork,
+// bind-mounted in a private mount namespace (inside a user namespace, so no privileges are
+// needed). The child's world.sav and its clean-up of current/ then never touch the folder the
+// game keeps using, and it copies current/ exactly as it was at the fork. Everything else,
+// including the new autosave folder, is the real file system.
+std::string isolate_files(const std::string &snapshot, const std::string &current) {
+    uid_t uid = getuid();
+    gid_t gid = getgid();
+    if (unshare(CLONE_NEWUSER | CLONE_NEWNS) != 0)
+        return std::string("unshare: ") + strerror(errno);
+    if (!write_proc("/proc/self/setgroups", "deny") ||
+        !write_proc("/proc/self/uid_map", std::to_string(uid) + " " + std::to_string(uid) + " 1") ||
+        !write_proc("/proc/self/gid_map", std::to_string(gid) + " " + std::to_string(gid) + " 1"))
+        return std::string("id maps: ") + strerror(errno);
+    if (mount(nullptr, "/", nullptr, MS_REC | MS_PRIVATE, nullptr) != 0)
+        return std::string("private mounts: ") + strerror(errno);
+    if (mount(snapshot.c_str(), current.c_str(), nullptr, MS_BIND, nullptr) != 0)
+        return std::string("bind mount: ") + strerror(errno);
+    return "";
+}
+
 void child_report(const std::string &msg) {
     std::string line = msg + "\n";
     (void)!write(child_pipe, line.data(), line.size());
 }
 
-void child_start(int fd, pid_t parent_tid) {
+void child_start(int out_fd, int in_fd, pid_t parent_tid, const std::string &snapshot,
+                 const std::string &current) {
     in_child = true;
-    child_pipe = fd;
+    child_pipe = out_fd;
+    child_in = in_fd;
     std::string lock_note = adopt_core_lock(parent_tid);
     prctl(PR_SET_NAME, "dwarfforker");
     prctl(PR_SET_PTRACER, PR_SET_PTRACER_ANY); // spike: lets gdb attach to a hung child
     setpriority(PRIO_PROCESS, 0, 10); // the game comes first
-    isolate_fds(fd);
+    // A crash in the child should just end it: DF's and SDL's crash handlers would run the
+    // game's exit code (Steam, sound, ...) in a process that only shares those with the game.
+    // And no multi-GB core dump.
+    for (int sig : {SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGABRT, SIGTERM, SIGINT, SIGHUP})
+        signal(sig, SIG_DFL);
+    rlimit no_core = {0, 0};
+    setrlimit(RLIMIT_CORE, &no_core);
+    isolate_fds({out_fd, in_fd});
+    std::string err = isolate_files(snapshot, current);
+    if (!err.empty()) {
+        trace.line("cannot isolate save/current: " + err);
+        child_report("fail cannot isolate save/current: " + err);
+        _exit(3);
+    }
     trace.line("child started, pid " + std::to_string(getpid()) + "; " + lock_note);
 }
 
@@ -288,6 +346,7 @@ void child_start(int fd, pid_t parent_tid) {
     auto &m = plotinfo->main;
     int last_sub = -3;
     long frames = 0;
+    bool asked = false;
     while (m.autosave_request) {
         int sub = int(m.save_progress.substage);
         if (sub != last_sub) {
@@ -295,27 +354,51 @@ void child_start(int fd, pid_t parent_tid) {
             trace.line("step " + sub_name(sub));
             last_sub = sub;
         }
+        // ClosingFile and Finishing run in one frame. Finishing replaces an autosave folder,
+        // which may be the one the game reads its data files from: the game holds still
+        // meanwhile.
+        if (sub == int(df::save_substage::ClosingFile) && !asked) {
+            child_report("finish?");
+            char go;
+            if (read(child_in, &go, 1) != 1) _exit(4); // the parent is gone or declined
+            asked = true;
+            trace.line("go-ahead for the last step");
+        }
         if (mainloop()) {
             child_report("fail DF wanted to quit");
             _exit(2);
         }
         frames++;
     }
-    // DF clears the request once Finishing has swapped the new autosave folder in
+    // DF clears the request once Finishing has swapped the new autosave folder in. A normal
+    // save also leaves these in memory; the parent takes them over.
     trace.line("done after " + std::to_string(frames) + " frames, at tick " + std::to_string(*cur_year_tick));
-    child_report("done " + sub_name(int(m.save_progress.substage)));
+    child_report("cycle " + std::to_string(game->autosave_cycle));
+    child_report("save_dir " + world->cur_savegame.save_dir);
+    child_report("loaded " + world->loaded_save_path.string());
+    child_report("done");
     _exit(0);
 }
 
 // ---- the parent ---------------------------------------------------------------------------
 
+constexpr double FINISH_TIMEOUT_MS = 60 * 1000;
+
 struct Job {
     pid_t pid = 0;
-    int fd = -1;
-    double started = 0, last_progress = 0;
+    int fd = -1;       // the child's reports
+    int to_child = -1; // the go-ahead for the last step
+    double started = 0, last_progress = 0, finish_started = 0;
     int32_t tick = 0;
     std::string received;
     int step = -1;
+    bool finishing = false, done = false;
+    std::string snapshot, current;
+    struct FileId { dev_t dev; ino_t ino; off_t size; timespec mtime; };
+    std::vector<std::pair<std::string, FileId>> current_at_fork; // file name -> identity
+    // what the child's save left in memory
+    int32_t cycle = -1;
+    std::string save_dir, loaded;
 };
 Job job;
 std::vector<pid_t> to_reap;
@@ -346,13 +429,48 @@ void start_foreground_save() {
     m.save_progress.info.units_offloaded = -1;
 }
 
+bool file_id(const std::string &path, Job::FileId &id) {
+    struct stat st;
+    if (stat(path.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) return false;
+    id = {st.st_dev, st.st_ino, st.st_size, st.st_mtim};
+    return true;
+}
+
+// A normal save deletes files from save/current once they are in the new autosave (DFHack's
+// files and world.sav, at least). The child did that in its snapshot only: delete the same
+// files from the real current/, unless the game wrote them again since the fork.
+int mirror_cleanup() {
+    int removed = 0;
+    for (auto &[name, at_fork] : job.current_at_fork) {
+        Job::FileId snap, now;
+        if (file_id(job.snapshot + "/" + name, snap)) continue; // the child kept it
+        std::string real = job.current + "/" + name;
+        if (!file_id(real, now)) continue;
+        if (now.dev == at_fork.dev && now.ino == at_fork.ino && now.size == at_fork.size &&
+            now.mtime.tv_sec == at_fork.mtime.tv_sec && now.mtime.tv_nsec == at_fork.mtime.tv_nsec &&
+            unlink(real.c_str()) == 0)
+            removed++;
+    }
+    return removed;
+}
+
 void finish_job(color_ostream &out, bool ok, const std::string &why) {
     double secs = (now_ms() - job.started) / 1000.0;
     if (job.fd >= 0) close(job.fd);
+    if (job.to_child >= 0) close(job.to_child);
     to_reap.push_back(job.pid);
-    char buf[256];
+    char buf[512];
     if (ok) {
-        snprintf(buf, sizeof buf, "background save of tick %d finished in %.1f s", job.tick, secs);
+        // as a normal save leaves them: the next autosave slot, and the folder the game now
+        // reads its data files from (the new autosave)
+        game->autosave_cycle = job.cycle;
+        world->cur_savegame.save_dir = job.save_dir;
+        world->loaded_save_path = job.loaded;
+        if (d_init->feature.flags.is_set(df::d_init_flags4::AUTOSAVE_PAUSE))
+            *pause_state = true; // as DF does after an autosave
+        int removed = mirror_cleanup();
+        snprintf(buf, sizeof buf, "background save of tick %d finished in %.1f s -> %s (%d file(s) cleaned from current/)",
+                 job.tick, secs, job.save_dir.c_str(), removed);
         say(out, buf);
     } else {
         snprintf(buf, sizeof buf, "background save of tick %d failed after %.1f s (%s, last step %s); saving normally",
@@ -361,14 +479,16 @@ void finish_job(color_ostream &out, bool ok, const std::string &why) {
         foreground_next = true;
         start_foreground_save();
     }
+    std::error_code ec;
+    if (!job.snapshot.empty()) std::filesystem::remove_all(job.snapshot, ec);
     last_result = buf;
     job = Job();
     reap();
 }
 
-// in the parent, every frame while a child is saving
-void poll_job(color_ostream &out) {
-    char buf[512];
+// one non-blocking look at the child
+void poll_once(color_ostream &out) {
+    char buf[1024];
     ssize_t n;
     while ((n = read(job.fd, buf, sizeof buf)) > 0) {
         job.received.append(buf, n);
@@ -379,37 +499,100 @@ void poll_job(color_ostream &out) {
     while ((nl = job.received.find('\n')) != std::string::npos) {
         std::string line = job.received.substr(0, nl);
         job.received.erase(0, nl + 1);
+        auto arg = [&](const char *key) { return line.substr(strlen(key) + 1); };
         if (line.rfind("step ", 0) == 0) {
-            job.step = atoi(line.c_str() + 5);
-        } else if (line.rfind("done", 0) == 0) {
+            job.step = atoi(arg("step").c_str());
+        } else if (line == "finish?") {
+            job.finishing = true;
+            job.finish_started = now_ms();
+            (void)!write(job.to_child, "g", 1);
+        } else if (line.rfind("cycle ", 0) == 0) {
+            job.cycle = atoi(arg("cycle").c_str());
+        } else if (line.rfind("save_dir ", 0) == 0) {
+            job.save_dir = arg("save_dir");
+        } else if (line.rfind("loaded ", 0) == 0) {
+            job.loaded = arg("loaded");
+        } else if (line == "done") {
             finish_job(out, true, "");
+            return;
+        } else if (line.rfind("fail ", 0) == 0) {
+            kill(job.pid, SIGKILL);
+            waitpid(job.pid, nullptr, 0);
+            finish_job(out, false, arg("fail"));
             return;
         }
     }
     if (eof) {
         int status = 0;
         std::string why = "the child exited";
-        if (waitpid(job.pid, &status, WNOHANG) == job.pid && WIFSIGNALED(status))
+        if (waitpid(job.pid, &status, 0) == job.pid && WIFSIGNALED(status))
             why = std::string("the child crashed: ") + strsignal(WTERMSIG(status));
         finish_job(out, false, why);
         return;
     }
     double t = now_ms();
-    if (t - job.last_progress > STALL_MS || t - job.started > TIMEOUT_MS) {
+    if (t - job.last_progress > STALL_MS || t - job.started > TIMEOUT_MS ||
+        (job.finishing && t - job.finish_started > FINISH_TIMEOUT_MS)) {
         kill(job.pid, SIGKILL);
         waitpid(job.pid, nullptr, 0); // dies at once; don't leave a zombie
         finish_job(out, false, "the child stopped making progress");
     }
 }
 
-// a save may not start while a child still writes: both would use save/current/world.sav
+// in the parent, every frame while a child is saving
+void poll_job(color_ostream &out) {
+    poll_once(out);
+    // during the child's last step (~0.1 s) the game holds still: see child_run
+    while (job.pid && job.finishing) {
+        usleep(2000);
+        poll_once(out);
+    }
+}
+
+// a save may not start while a child still writes: both would replace autosave folders
 void wait_for_child(color_ostream &out, const char *reason) {
     if (!job.pid) return;
     say(out, std::string("waiting for the background save to finish: ") + reason);
     while (job.pid) {
-        usleep(50 * 1000);
+        usleep(20 * 1000);
         poll_job(out);
     }
+}
+
+// Copies save/current to <save folder>/../dwarfforker/current-<pid>, for the child to use as
+// its save/current (see isolate_files). current/ is small: the data files DF changed since the
+// save was loaded.
+std::string make_snapshot(std::string &snapshot, std::string &current, double &ms, uintmax_t &bytes) {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    if (world->loaded_save_path.empty()) return "the game has no save folder yet";
+    fs::path root = fs::absolute(world->loaded_save_path, ec).parent_path(); // .../save
+    fs::path cur = root / "current";
+    if (!fs::is_directory(cur, ec)) return "no " + cur.string();
+    fs::path dir = root.parent_path() / "dwarfforker";
+    // leftovers of games that ended during a background save
+    for (auto &e : fs::directory_iterator(dir, ec)) {
+        std::string name = e.path().filename().string();
+        if (name.rfind("current-", 0) == 0 && !fs::exists("/proc/" + name.substr(8)))
+            fs::remove_all(e.path(), ec);
+    }
+    fs::path snap = dir / ("current-" + std::to_string(getpid()));
+    double t0 = now_ms();
+    fs::remove_all(snap, ec);
+    fs::create_directories(snap, ec);
+    if (ec) return "cannot create " + snap.string() + ": " + ec.message();
+    fs::copy(cur, snap, fs::copy_options::recursive | fs::copy_options::copy_symlinks, ec);
+    if (ec) {
+        fs::remove_all(snap, ec);
+        return "cannot copy " + cur.string() + ": " + ec.message();
+    }
+    ms = now_ms() - t0;
+    bytes = 0;
+    for (auto &e : fs::recursive_directory_iterator(snap, ec))
+        if (e.is_regular_file(ec)) bytes += e.file_size(ec);
+    snapshot = snap.string();
+    current = cur.string();
+    return "";
 }
 
 void fork_save(color_ostream &out) {
@@ -419,38 +602,50 @@ void fork_save(color_ostream &out) {
         say(out, "units are still being offloaded; saving normally");
         return;
     }
-    int p[2];
-    if (pipe2(p, O_CLOEXEC) != 0) {
+    // sanity check of the CoreLockMirror layout: the lock is ours (the simulation thread's) now
+    if (core_lock()->owner.load() != std::this_thread::get_id()) {
+        say(out, "DFHack's core lock does not look as expected; saving normally", true);
+        return;
+    }
+    std::string snapshot, current;
+    double snap_ms = 0;
+    uintmax_t snap_bytes = 0;
+    std::string err = make_snapshot(snapshot, current, snap_ms, snap_bytes);
+    if (!err.empty()) {
+        say(out, "cannot snapshot save/current (" + err + "); saving normally", true);
+        return;
+    }
+    int up[2], down[2];
+    if (pipe2(up, O_CLOEXEC) != 0 || pipe2(down, O_CLOEXEC) != 0) {
         say(out, std::string("pipe failed: ") + strerror(errno) + "; saving normally", true);
+        std::error_code ec;
+        std::filesystem::remove_all(snapshot, ec);
         return;
     }
     int32_t tick = *cur_year_tick;
     trace.line("forking at tick " + std::to_string(tick));
     fflush(nullptr); // or the child would write out the parent's buffered output again
-    // sanity check of the CoreLockMirror layout: the lock is ours (the simulation thread's) now
-    auto *lock = core_lock();
-    if (lock->owner.load() != std::this_thread::get_id()) {
-        close(p[0]);
-        close(p[1]);
-        say(out, "DFHack's core lock does not look as expected; saving normally", true);
-        return;
-    }
     pid_t tid = syscall(SYS_gettid);
     double t0 = now_ms();
     pid_t pid = fork();
     if (pid == 0) {
-        close(p[0]);
-        child_start(p[1], tid);
+        close(up[0]);
+        close(down[1]);
+        child_start(up[1], down[0], tid, snapshot, current);
         child_run(); // OpeningFile .. Finishing, in the child only
     }
     double fork_ms = now_ms() - t0;
-    close(p[1]);
+    close(up[1]);
+    close(down[0]);
     if (pid < 0) {
-        close(p[0]);
+        close(up[0]);
+        close(down[1]);
+        std::error_code ec;
+        std::filesystem::remove_all(snapshot, ec);
         say(out, std::string("fork failed: ") + strerror(errno) + "; saving normally", true);
         return;
     }
-    fcntl(p[0], F_SETFL, O_NONBLOCK);
+    fcntl(up[0], F_SETFL, O_NONBLOCK);
     // the parent's own save ends here, as a finished save would leave it
     auto &m = plotinfo->main;
     m.autosave_request = false;
@@ -459,11 +654,19 @@ void fork_save(color_ostream &out) {
     m.save_progress.stage = int(df::save_substage::Finishing);
     job = Job();
     job.pid = pid;
-    job.fd = p[0];
+    job.fd = up[0];
+    job.to_child = down[1];
+    job.snapshot = snapshot;
+    job.current = current;
+    for (auto &e : std::filesystem::directory_iterator(current, std::filesystem::directory_options::skip_permission_denied)) {
+        Job::FileId id;
+        if (file_id(e.path().string(), id)) job.current_at_fork.emplace_back(e.path().filename().string(), id);
+    }
     job.started = job.last_progress = now_ms();
     job.tick = tick;
-    char buf[128];
-    snprintf(buf, sizeof buf, "saving tick %d in the background (pid %d, fork took %.1f ms)", tick, pid, fork_ms);
+    char buf[256];
+    snprintf(buf, sizeof buf, "saving tick %d in the background (pid %d; snapshot of current/ %.1f ms, %ju KB; fork %.1f ms)",
+             tick, pid, snap_ms, snap_bytes / 1024, fork_ms);
     say(out, buf);
 }
 

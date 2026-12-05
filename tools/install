@@ -7,7 +7,11 @@ DFRUN="$ROOT/dfplex/tools/dfrun"
 if ninja -C "$ROOT/dfhack/build" dwarfforker 2>&1 | grep -E "error|warning:|FAILED"; then exit 1; fi
 running=0
 "$DFRUN" lua 'print(1)' 2>/dev/null | grep -qx 1 && running=1
+enabled=0; tracing=0
 if [ $running = 1 ]; then
+  st=$("$DFRUN" dwarfforker status 2>/dev/null)
+  echo "$st" | grep -q "^dwarfforker: enabled" && enabled=1
+  echo "$st" | grep -q "trace on" && tracing=1
   for i in 1 2 3 4 5; do
     "$DFRUN" unload dwarfforker >/dev/null 2>&1 || true
     "$DFRUN" plug dwarfforker | grep -q "unloaded\|not loaded" && break
@@ -17,5 +21,9 @@ fi
 P="$ROOT/df-dev/hack/plugins"
 command cp -f "$ROOT/dfhack/build/plugins/external/dwarfforker/dwarfforker.plug.so" "$P/dwarfforker.plug.so.new"
 mv -f "$P/dwarfforker.plug.so.new" "$P/dwarfforker.plug.so"
-[ $running = 1 ] && "$DFRUN" load dwarfforker
-echo "dwarfforker installed (dev game running: $running)"
+if [ $running = 1 ]; then
+  "$DFRUN" load dwarfforker
+  [ $tracing = 1 ] && "$DFRUN" dwarfforker trace on >/dev/null
+  [ $enabled = 1 ] && "$DFRUN" enable dwarfforker >/dev/null
+fi
+echo "dwarfforker installed (dev game running: $running, enabled: $enabled, trace: $tracing)"
