@@ -1,0 +1,39 @@
+#!/bin/sh
+# Packages the Linux build for players:
+#   dist/dwarfforker-VERSION-df53.17-linux64.tar.gz  hack/plugins/dwarfforker.plug.so (stripped),
+#                                                    README-dwarfforker.txt, LICENSE-dwarfforker.txt
+#   dist/symbols-linux/VERSION/dwarfforker.plug.so   the same plugin unstripped (gdb, addr2line)
+# Usage: tools/package-linux   (VERSION: git describe, e.g. 0.1.0 at tag v0.1.0)
+# The plugin comes from DFHack's install step, not the build tree: the built .so has an RPATH
+# into dfhack/build, the installed one $ORIGIN/.. like DFHack's own plugins.
+set -e
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+BUILD="$ROOT/../dfhack/build"
+VERSION="$(git -C "$ROOT" describe --tags --always --dirty | sed 's/^v//')"
+DFHACK_VERSION=$(sed -n 's/^set(DF_VERSION "\(.*\)")/\1/p' "$ROOT/../dfhack/CMakeLists.txt")-$(sed -n 's/^set(DFHACK_RELEASE "\(.*\)")/\1/p' "$ROOT/../dfhack/CMakeLists.txt")
+cmake "$BUILD" >/dev/null # refreshes the version compiled in
+ninja -C "$BUILD" dwarfforker >/dev/null
+stage=$(mktemp -d)
+trap 'rm -rf "$stage"' EXIT
+cmake -DCMAKE_INSTALL_PREFIX="$stage/install" -P "$BUILD/plugins/external/dwarfforker/cmake_install.cmake" >/dev/null
+SO="$stage/install/hack/plugins/dwarfforker.plug.so"
+[ -f "$SO" ] || { echo "install step produced no $SO" >&2; exit 1; }
+readelf -d "$SO" | grep -q 'R.*PATH.*\$ORIGIN' || { echo "unexpected RPATH in $SO" >&2; exit 1; }
+strings "$SO" | grep -qx "$DFHACK_VERSION" || { echo "$SO is not built for DFHack $DFHACK_VERSION" >&2; exit 1; }
+strings "$SO" | grep -qx "$VERSION" || { echo "$SO does not carry version $VERSION (stale build?)" >&2; exit 1; }
+
+sym="$ROOT/dist/symbols-linux/$VERSION"
+mkdir -p "$sym"
+command cp -f "$SO" "$sym/"
+
+pkg="$stage/pkg"
+mkdir -p "$pkg/hack/plugins"
+strip --strip-unneeded -o "$pkg/hack/plugins/dwarfforker.plug.so" "$SO"
+sed -e "s/@VERSION@/$VERSION/g" -e "s/@DFHACK_VERSION@/$DFHACK_VERSION/g" \
+    "$ROOT/packaging/README-dwarfforker.txt" > "$pkg/README-dwarfforker.txt"
+command cp -f "$ROOT/LICENSE" "$pkg/LICENSE-dwarfforker.txt"
+tgz="$ROOT/dist/dwarfforker-$VERSION-df53.17-linux64.tar.gz"
+mkdir -p "$ROOT/dist"
+tar -C "$pkg" --owner=0 --group=0 -czf "$tgz" .
+echo "$tgz"; tar -tvzf "$tgz"
+echo "symbols: $sym"

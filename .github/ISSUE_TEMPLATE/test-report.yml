@@ -1,0 +1,78 @@
+name: Test report
+description: Tell us how dwarfforker worked for you, good or bad
+title: "Test report: "
+labels: ["test report"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for testing! Every report helps, including "it just worked".
+        Please don't paste anything private (your user name in paths, your Steam ID).
+  - type: dropdown
+    id: result
+    attributes:
+      label: What happened?
+      options:
+        - Autosaves ran in the background and the game kept going
+        - "`enable dwarfforker` said background saves can't work here"
+        - It fell back to normal saves (status says why)
+        - The game froze, hung or crashed
+        - A background autosave didn't load, or loaded wrong
+        - Something else (describe below)
+    validations:
+      required: true
+  - type: dropdown
+    id: loaded
+    attributes:
+      label: Did you load an autosave that was made in the background?
+      options:
+        - Yes, and it loaded and played fine
+        - Yes, and something was wrong (describe below)
+        - Not yet
+    validations:
+      required: true
+  - type: textarea
+    id: status
+    attributes:
+      label: "`dwarfforker status` after an autosave"
+      render: text
+    validations:
+      required: true
+  - type: input
+    id: system
+    attributes:
+      label: Linux distribution and version
+      placeholder: e.g. Fedora 41, Ubuntu 24.04, Arch, Steam Deck (SteamOS 3.6)
+    validations:
+      required: true
+  - type: dropdown
+    id: steam
+    attributes:
+      label: How do you run Steam?
+      options:
+        - Native Steam package
+        - Flatpak Steam
+        - Snap Steam
+        - Steam Deck
+        - Not via Steam
+    validations:
+      required: true
+  - type: input
+    id: hardware
+    attributes:
+      label: File system of the save folder, RAM, CPU
+      placeholder: "e.g. ext4 on SSD, 16 GB, 8 cores  (df -T ~/.local/share/Bay\\ 12\\ Games shows the file system)"
+  - type: input
+    id: fort
+    attributes:
+      label: Size of the fort's save folder
+      placeholder: "e.g. 28 MB  (du -sh on the save folder)"
+  - type: input
+    id: plugins
+    attributes:
+      label: Other DFHack plugins or mods you have enabled
+  - type: textarea
+    id: notes
+    attributes:
+      label: Anything else
+      description: FPS during the save, how long normal saves took for you, problems, surprises.
